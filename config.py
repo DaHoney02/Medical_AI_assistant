@@ -14,9 +14,9 @@ REDIS_URL = "redis://localhost:6379/0"
 
 # MySQL配置
 MYSQL_HOST = "localhost"
-MYSQL_USER = "root"
-MYSQL_PASSWORD = "123456"
-MYSQL_DB = "financial_rag"
+MYSQL_USER = " "
+MYSQL_PASSWORD = " "
+MYSQL_DB = " "
 
 # 系统配置
 MEMORY_WINDOW = 6  # 保留6条对话历史
