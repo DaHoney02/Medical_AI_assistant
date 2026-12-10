@@ -7,38 +7,76 @@ from rag_chain import rag_chain
 from mysql_db import mysql
 from loguru import logger
 
-SESSION_ID = str(uuid.uuid4())
 
 
 # ---------- 知识库操作 ----------
+
 def upload_file(kb_name, file):
     """上传文档到选中的知识库（如果知识库不存在则自动创建）"""
+
+    # 1. 检查输入
     if not kb_name:
         return "请先选择或输入知识库名称"
+
     if file is None:
         return "请选择文件"
 
-    # 获取原始文件名（Gradio 上传组件提供的原始文件名）
-    original_filename = file.orig_name if hasattr(file, 'orig_name') else file.name
+    # 2. 获取原始文件名
+    original_filename = (
+        file.orig_name if hasattr(file, "orig_name") else file.name
+    )
 
-    kbs = mysql.get_all_kb()
-    kb_id = None
-    for kid, name in kbs:
-        if name == kb_name:
-            kb_id = kid
-            break
+    try:
+        # 3. 查询知识库是否存在
+        kbs = mysql.get_all_kb()
 
-    if not kb_id:
-        kb_id = str(uuid.uuid4())
-        mysql.insert_kb(kb_id, kb_name)
-        logger.info(f"自动创建知识库：{kb_name} (id={kb_id})")
+        kb_id = next(
+            (kid for kid, name in kbs if name == kb_name),
+            None
+        )
 
-    docs = processor.load_file(file.name, original_filename)   # 传递原始文件名
-    if not docs:
-        return "文件解析失败或为空"
-    vector_store.add_documents(kb_id, docs)
-    mysql.insert_doc(str(uuid.uuid4()), kb_id, original_filename)   # 存储原始文件名
-    return f"上传成功，共 {len(docs)} 个片段（知识库：{kb_name}）"
+        # 4. 不存在时创建知识库
+        if not kb_id:
+            kb_id = str(uuid.uuid4())
+            mysql.insert_kb(kb_id, kb_name)
+
+            logger.info(
+                f"自动创建知识库：{kb_name} (id={kb_id})"
+            )
+
+        # 5. 解析文档
+        docs = processor.load_file(
+            file.name,
+            original_filename
+        )
+
+        if not docs:
+            return "文件解析失败或内容为空"
+
+        # 6. 写入 Chroma 向量库
+        count = vector_store.add_documents(kb_id, docs)
+
+        # 7. 保存文档元数据到 MySQL
+        mysql.insert_doc(
+            str(uuid.uuid4()),
+            kb_id,
+            original_filename
+        )
+
+        # 8. 清除该知识库旧的 BM25 检索器缓存
+        rag_chain.inval_ret_cacha(kb_id)
+
+        logger.info(
+            f"文档上传成功：{original_filename}，"
+            f"知识库：{kb_name}，片段数：{count}"
+        )
+
+        # 9. 返回上传结果
+        return f"上传成功，共 {count} 个片段（知识库：{kb_name}）"
+
+    except Exception as e:
+        logger.exception(f"文档上传失败：{e}")
+        return f"文档上传失败：{str(e)}"
 
 
 def delete_kb(kb_name):
@@ -54,8 +92,19 @@ def delete_kb(kb_name):
     if not kb_id:
         return "知识库不存在，请刷新后重试"
 
-    vector_store.delete_kb(kb_id)
-    mysql.delete_kb(kb_id)
+    # 1.删除Chroma
+    vector_dele=vector_store.delete_kb(kb_id)
+    if not vector_dele:
+        return "向量库删除失败，未继续删除数据库记录"
+
+    # 2.删除MYSQL
+    mysql_dele=mysql.delete_kb(kb_id)
+    if not mysql_dele:
+        return  "MYSQL删除失败，请检查并执行数据补偿"
+
+    # 3.清除检查器缓存
+    rag_chain.inval_ret_cacha(kb_id)
+
     logger.info(f"已删除知识库：{kb_name} (id={kb_id})")
     return f"已删除知识库：{kb_name}"
 
@@ -68,9 +117,10 @@ def get_kb_list():
 
 
 # ---------- 对话逻辑 ----------
-def chat_response(kb_name, message, history):
+def chat_response(kb_name, message, history,session_id):
     """
-    history: list of dicts with keys 'role' and 'content'
+    医学问答回调
+    session_id:当前Gradio会话独立ID
     """
     if not message:
         return history
@@ -97,33 +147,38 @@ def chat_response(kb_name, message, history):
     full_answer = ""
     try:
         # 调用带引用的方法
-        resp_gen, citations = rag_chain.chat_with_citations(kb_id, SESSION_ID, message)
+        resp_gen, citations = rag_chain.chat_with_citations(kb_id, session_id, message)
+        # 流式输出
         for chunk in resp_gen:
             full_answer += str(chunk)
             history[-1]["content"] = full_answer
             yield history
 
-        # # 生成引用文本
-        # if citations:
-        #     ref_text = "\n\n---\n**参考来源：**\n"
-        #     for i, cit in enumerate(citations, 1):
-        #         page_info = f" 第{cit['page']}页" if cit['page'] else ""
-        #         ref_text += f"\n{i}. **{cit['source']}**{page_info}\n   > {cit['content']}\n"
-        #     # 将引用追加到答案末尾
-        #     history[-1]["content"] = full_answer + ref_text
-        #     yield history
-        # else:
-        #     # 没有引用时，确保已输出完整答案
-        #     yield history
+        # 生成引用文本
+        if citations:
+            ref_text = "\n\n---\n**参考来源：**\n"
+            for i, cit in enumerate(citations, 1):
+                page=cit.get("page")
+                page_info = f" 第{page}页" if page else ""
+                ref_text += f"\n{i}. **{cit['source']}**{page_info}\n   > {cit['content']}\n"
+            # 将引用追加到答案末尾
+            history[-1]["content"] = full_answer + ref_text
+            yield history
+        else:
+            # 没有引用时，确保已输出完整答案
+            yield history
 
-    except Exception as e:
-        logger.error(f"对话出错：{e}")
-        history[-1]["content"] = f"出错：{str(e)}"
+    except Exception:
+        logger.exception("医学问答执行失败")
+        history[-1]["content"] = "当前问答服务暂时出现异常，请稍后重试"
         yield history
 
 # ---------- Gradio 界面 ----------
 with gr.Blocks(title="临床指南与药品说明书智能问答助手") as demo:
+
     gr.Markdown("# 临床指南与药品说明书智能问答助手")
+
+    session_state=gr.State(value=lambda : str(uuid.uuid4()))
 
     with gr.Row():
         with gr.Column(scale=1):
@@ -170,7 +225,7 @@ with gr.Blocks(title="临床指南与药品说明书智能问答助手") as demo
 
     msg.submit(
         chat_response,
-        inputs=[kb_select, msg, chatbot],
+        inputs=[kb_select, msg, chatbot,session_state],
         outputs=chatbot
     ).then(
         lambda: "", None, msg

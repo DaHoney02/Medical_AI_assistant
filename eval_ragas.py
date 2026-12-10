@@ -1,4 +1,6 @@
 import os
+
+import uuid
 from datasets import Dataset
 from ragas import evaluate
 from ragas.metrics import (
@@ -49,23 +51,72 @@ def get_kb_id_by_name(kb_name):
             return kid
     raise ValueError(f"知识库 '{kb_name}' 不存在，请先在前端创建并上传临床指南或药品说明书。")
 
+def answer_with_docs(
+    self,
+    session_id,
+    question,
+    docs
+):
+    """
+    使用已经检索出的 Document 生成答案。
+    避免评估时重复检索。
+    """
+
+    context = "\n\n".join(
+        doc.page_content
+        for doc in docs
+    )
+
+    return self.rag_chain.invoke(
+        {
+            "input": question,
+            "context": context
+        },
+        config={
+            "configurable": {
+                "session_id": session_id
+            }
+        }
+    )
 
 # ---------- 生成 answers 和 contexts（同步）----------
-def generate_answers_and_contexts(kb_id, questions):
+def generate_answers_and_contexts(
+    kb_id,
+    questions
+):
+
     answers = []
     contexts = []
-    for q in questions:
-        # 获取检索到的上下文
-        context = rag_chain.retrieve(kb_id, q)
-        contexts.append([context])
 
-        # 同步生成答案（rag_chain.chat 是生成器）
-        full_answer = ""
-        for chunk in rag_chain.chat(kb_id, SESSION_ID, q):
-            full_answer += chunk
-        answers.append(full_answer)
+    for question in questions:
+
+        # 1. 只检索一次
+        docs = rag_chain.retrieve_docs(
+            kb_id,
+            question
+        )
+
+        # 2. 每个 Chunk 独立作为一个 Context
+        context_list = [
+            doc.page_content
+            for doc in docs
+        ]
+
+        contexts.append(context_list)
+
+        # 3. 每个评估问题使用独立 Session
+        session_id = str(uuid.uuid4())
+
+        # 4. 基于同一批检索结果生成答案
+        answer = rag_chain.answer_with_docs(
+            session_id,
+            question,
+            docs
+        )
+
+        answers.append(answer)
+
     return answers, contexts
-
 
 # ---------- 主评估流程（同步）----------
 def main():

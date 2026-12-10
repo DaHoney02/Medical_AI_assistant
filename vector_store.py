@@ -67,6 +67,14 @@ class OptimizedChroma:
             )
             raise
 
+    def collection_exists(self,kb_id):
+        """检查Chroma Collection 是否存在"""
+        try:
+            self.client.get_collection(kb_id)
+            return True
+        except Exception:
+            return  False
+
     def delete_kb(self, kb_id):
         """删除指定知识库的向量集合"""
 

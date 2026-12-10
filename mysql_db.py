@@ -1,70 +1,166 @@
 import mysql.connector  #MYSQL官方python连接驱动
 from config import *  #读取MYSQL账号、库名等配置
 from loguru import logger
+from mysql.connector.pooling import MySQLConnectionPool
+from contextlib import contextmanager
 
+from config import (
+    MYSQL_HOST,
+    MYSQL_PORT,
+    MYSQL_USER,
+    MYSQL_PASSWORD,
+    MYSQL_DB,
+)
+
+from loguru import logger
 
 """
 1.本地需要有MYSQL---二维表---字段 类型
 2.连接数据库---函数/模块(实现数据库的增删改查)
 """
+
+from mysql.connector.pooling import MySQLConnectionPool
+from contextlib import contextmanager
+
+from config import (
+    MYSQL_HOST,
+    MYSQL_PORT,
+    MYSQL_USER,
+    MYSQL_PASSWORD,
+    MYSQL_DB,
+)
+
+from loguru import logger
+
+
 class MySQLDB:
-    def __init__(self):  #初始化
-        self.conn = mysql.connector.connect(  #建立数据库连接
+
+    def __init__(self):
+        # 初始化数据库连接池
+        self.pool = MySQLConnectionPool(
+            pool_name="medical_pool",
+            pool_size=5,
             host=MYSQL_HOST,
+            port=MYSQL_PORT,
             user=MYSQL_USER,
             password=MYSQL_PASSWORD,
-            database=MYSQL_DB
+            database=MYSQL_DB,
+            autocommit=False,
         )
-        # cursor（）游标对象，执行execute()、获取查询结果
-        self.cursor = self.conn.cursor()  #创建游标（执行SQL、获取结果的载体）
-        self.create_tables()  #初始化建表
 
+        self.create_tables()
 
-    # 建表方法
+    @contextmanager
+    def get_cursor(self):
+        """
+        获取独立数据库连接和 Cursor。
+        操作成功提交，异常时回滚。
+        """
+        conn = self.pool.get_connection()
+        cursor = conn.cursor()
+
+        try:
+            yield conn, cursor
+            conn.commit()
+
+        except Exception:
+            conn.rollback()
+            logger.exception("MySQL 数据库操作失败")
+            raise
+
+        finally:
+            cursor.close()
+            conn.close()
+
     def create_tables(self):
-        # 知识库表
-        self.cursor.execute('''CREATE TABLE IF NOT EXISTS knowledge_base
-                             (id VARCHAR(64) PRIMARY KEY, name VARCHAR(255), create_time DATETIME)''')
-        # 文档表
-        self.cursor.execute('''CREATE TABLE IF NOT EXISTS documents
-                             (id VARCHAR(64) PRIMARY KEY, kb_id VARCHAR(64), filename VARCHAR(255), upload_time DATETIME)''')
-        # 对话历史表
-        self.cursor.execute('''CREATE TABLE IF NOT EXISTS chat_history
-                             (id VARCHAR(64) PRIMARY KEY, session_id VARCHAR(64), content TEXT, role VARCHAR(20), create_time DATETIME)''')
-        self.conn.commit()
+        """初始化数据库表结构。"""
+
+        with self.get_cursor() as (_, cursor):
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_base (
+                    id VARCHAR(64) PRIMARY KEY,
+                    name VARCHAR(255) NOT NULL UNIQUE,
+                    create_time DATETIME NOT NULL
+                )
+            """)
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS documents (
+                    id VARCHAR(64) PRIMARY KEY,
+                    kb_id VARCHAR(64) NOT NULL,
+                    filename VARCHAR(255) NOT NULL,
+                    upload_time DATETIME NOT NULL,
+                    INDEX idx_documents_kb_id (kb_id),
+                    CONSTRAINT fk_documents_kb
+                    FOREIGN KEY (kb_id)
+                    REFERENCES knowledge_base(id)
+                    ON DELETE CASCADE
+                )
+            """)
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS chat_history (
+                    id VARCHAR(64) PRIMARY KEY,
+                    session_id VARCHAR(64) NOT NULL,
+                    content TEXT,
+                    role VARCHAR(20),
+                    create_time DATETIME
+                )
+            """)
 
     def insert_kb(self, kb_id, name):
-        self.cursor.execute("INSERT INO knowledge_base VALUES (%s, %s, NOW())", (kb_id, name))
-        self.conn.commit()
+        """创建知识库。"""
+
+        with self.get_cursor() as (_, cursor):
+
+            cursor.execute("""
+                INSERT INTO knowledge_base
+                (id, name, create_time)
+                VALUES (%s, %s, NOW())
+            """, (kb_id, name))
 
     def insert_doc(self, doc_id, kb_id, filename):
-        self.cursor.execute("INSERT INTO documents VALUES (%s, %s, %s, NOW())", (doc_id, kb_id, filename))
-        self.conn.commit()
+        """保存文档元数据。"""
+
+        with self.get_cursor() as (_, cursor):
+
+            cursor.execute("""
+                INSERT INTO documents
+                (id, kb_id, filename, upload_time)
+                VALUES (%s, %s, %s, NOW())
+            """, (doc_id, kb_id, filename))
 
     def get_all_kb(self):
-        self.cursor.execute("SELECT id, name FROM knowledge_base")
-        return self.cursor.fetchall()
+        """查询全部知识库。"""
+
+        with self.get_cursor() as (_, cursor):
+
+            cursor.execute("""
+                SELECT id, name
+                FROM knowledge_base
+                ORDER BY create_time DESC
+            """)
+
+            return cursor.fetchall()
 
     def delete_kb(self, kb_id):
-        try:
-            # 先检查知识库是否存在
-            self.cursor.execute("SELECT id FROM knowledge_base WHERE id=%s", (kb_id,))
-            if not self.cursor.fetchone():
-                logger.warning(f"知识库 {kb_id} 不存在于 MySQL 中")
-                return False
+        """删除 MySQL 中的知识库记录。"""
 
-            # 删除文档
-            self.cursor.execute("DELETE FROM documents WHERE kb_id=%s", (kb_id,))
-            doc_deleted = self.cursor.rowcount
-            # 删除知识库
-            self.cursor.execute("DELETE FROM knowledge_base WHERE id=%s", (kb_id,))
-            kb_deleted = self.cursor.rowcount
-            self.conn.commit()
-            logger.info(f"删除 MySQL 记录：知识库 {kb_deleted} 条，文档 {doc_deleted} 条")
-            return kb_deleted > 0
-        except Exception as e:
-            self.conn.rollback()
-            logger.error(f"删除 MySQL 失败：{e}")
+        try:
+            with self.get_cursor() as (_, cursor):
+
+                cursor.execute(
+                    "DELETE FROM knowledge_base WHERE id = %s",
+                    (kb_id,)
+                )
+
+                return cursor.rowcount > 0
+
+        except Exception:
+            logger.exception(
+                f"MySQL 删除知识库失败：{kb_id}"
+            )
             return False
 
 mysql = MySQLDB()
