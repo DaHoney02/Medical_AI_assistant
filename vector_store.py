@@ -94,7 +94,5 @@ class OptimizedChroma:
                 f"删除医学知识库向量集合失败：{kb_id}"
             )
             return False
-
-
 # 全局共享实例
 vector_store = OptimizedChroma()

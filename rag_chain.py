@@ -67,7 +67,7 @@ class RAGChain:
              不能代替医生诊断、处方和临床诊断
              
              【参考文档】
-             {context}
+             {content}
              """
            ),
             MessagesPlaceholder(variable_name="chat_history",n_messages=MEMORY_WINDOW),
@@ -75,41 +75,66 @@ class RAGChain:
         ])
 
     def _get_hybrid_retriever(self, kb_id):
-        """获取知识库的混合检索器：向量检索：Chroma+BM25关键词检索"""
+        """获取知识库混合检索器：Chroma 向量检索 + BM25 关键词检索"""
 
-        # 已经构建过的检索器直接复用
+        # 1. 优先使用缓存
         if kb_id in self.retrieve_cache:
             return self.retrieve_cache[kb_id]
 
         db = vector_store.get_db(kb_id)
 
-        # 获取Chroma中的文档+Metadata
-        result=db.get(include=["documents","metadatas"])
-        texts=result.get("documents") or []
-        metadatas=result.get("documents") or []
+        # 2. 从 Chroma 获取文档和元数据
+        result = db.get(
+            include=["documents", "metadatas"]
+        )
+
+        texts = result.get("documents") or []
+        metadatas = result.get("metadatas") or []
+
         if not texts:
             logger.warning(f"知识库没有文档：{kb_id}")
-            return db.as_retriever(search_kwargs={"k":8})
+            return db.as_retriever(
+                search_kwargs={"k": 8}
+            )
 
+        # 3. 重建 Document，保留元数据
+        documents = [
+            Document(
+                page_content=text,
+                metadata=metadata or {}
+            )
+            for text, metadata in zip(texts, metadatas)
+        ]
 
-        # 重新构建完整Document,保留Metadata
-        documents=[]
-        for text,metadata in zip(texts,metadatas):
-            documents.append(Document(page_content=text,metadata=metadata or {}))
+        # 4. Chroma 向量检索器
+        chroma_retriever = db.as_retriever(
+            search_kwargs={"k": 8}
+        )
 
-        # 向量检索器
-        chroma_retriever=db.as_retriever(seaech_kwargs={"k":8})
+        # 5. BM25 关键词检索器
+        bm25_retriever = BM25Retriever.from_documents(
+            documents
+        )
+        bm25_retriever.k = 8
 
-        bm25_ret = BM25Retriever.from_texts(documents)
-        bm25_ret.k = 8
-        hybrid_ret= EnsembleRetriever(
-            retrievers=[chroma_retriever, bm25_ret],
+        # 6. 混合检索
+        hybrid_retriever = EnsembleRetriever(
+            retrievers=[
+                chroma_retriever,
+                bm25_retriever
+            ],
             weights=[0.7, 0.3]
         )
-    #    缓存检索器
-        self.retrieve_cache[kb_id]=hybrid_ret
-        return  hybrid_ret
 
+        # 7. 缓存
+        self.retrieve_cache[kb_id] = hybrid_retriever
+
+        logger.info(
+            f"混合检索器构建成功：知识库 {kb_id}，"
+            f"文档片段数 {len(documents)}"
+        )
+
+        return hybrid_retriever
     # def _get_compressed_retriever(self, kb_id):
     #     """包装后的压缩检索器（自动重排序）"""
     #     base_retriever = self._get_hybrid_retriever(kb_id)

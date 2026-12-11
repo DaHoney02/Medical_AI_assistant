@@ -7,44 +7,24 @@ from rag_chain import rag_chain
 from mysql_db import mysql
 from loguru import logger
 
-
-
 # ---------- 知识库操作 ----------
 
 def upload_file(kb_name, file):
-    """上传文档到选中的知识库（如果知识库不存在则自动创建）"""
 
-    # 1. 检查输入
     if not kb_name:
         return "请先选择或输入知识库名称"
 
     if file is None:
         return "请选择文件"
 
-    # 2. 获取原始文件名
     original_filename = (
-        file.orig_name if hasattr(file, "orig_name") else file.name
+        file.orig_name
+        if hasattr(file, "orig_name")
+        else file.name
     )
 
     try:
-        # 3. 查询知识库是否存在
-        kbs = mysql.get_all_kb()
-
-        kb_id = next(
-            (kid for kid, name in kbs if name == kb_name),
-            None
-        )
-
-        # 4. 不存在时创建知识库
-        if not kb_id:
-            kb_id = str(uuid.uuid4())
-            mysql.insert_kb(kb_id, kb_name)
-
-            logger.info(
-                f"自动创建知识库：{kb_name} (id={kb_id})"
-            )
-
-        # 5. 解析文档
+        # 1. 先解析文档
         docs = processor.load_file(
             file.name,
             original_filename
@@ -53,31 +33,51 @@ def upload_file(kb_name, file):
         if not docs:
             return "文件解析失败或内容为空"
 
-        # 6. 写入 Chroma 向量库
-        count = vector_store.add_documents(kb_id, docs)
+        # 2. 查询知识库
+        kbs = mysql.get_all_kb()
 
-        # 7. 保存文档元数据到 MySQL
+        kb_id = next(
+            (kid for kid, name in kbs if name == kb_name),
+            None
+        )
+
+        # 3. 不存在则创建
+        if not kb_id:
+            kb_id = str(uuid.uuid4())
+            mysql.insert_kb(kb_id, kb_name)
+
+        # 4. 写入 Chroma
+        count = vector_store.add_documents(
+            kb_id,
+            docs
+        )
+
+        if not count:
+            return "向量入库失败，请检查文档和 Embedding 服务"
+
+        # 5. 立即清除旧检索器缓存
+        rag_chain.inval_ret_cacha(kb_id)
+
+        # 6. 保存 MySQL 文档记录
         mysql.insert_doc(
             str(uuid.uuid4()),
             kb_id,
             original_filename
         )
 
-        # 8. 清除该知识库旧的 BM25 检索器缓存
-        rag_chain.inval_ret_cacha(kb_id)
-
         logger.info(
             f"文档上传成功：{original_filename}，"
             f"知识库：{kb_name}，片段数：{count}"
         )
 
-        # 9. 返回上传结果
-        return f"上传成功，共 {count} 个片段（知识库：{kb_name}）"
+        return (
+            f"上传成功，共 {count} 个片段，"
+            f"知识库：{kb_name}"
+        )
 
-    except Exception as e:
-        logger.exception(f"文档上传失败：{e}")
-        return f"文档上传失败：{str(e)}"
-
+    except Exception:
+        logger.exception("文档上传失败")
+        return "文档上传失败，请检查后台日志"
 
 def delete_kb(kb_name):
     """删除选中的知识库（数据库 + 向量库）"""
@@ -241,4 +241,4 @@ with gr.Blocks(title="临床指南与药品说明书智能问答助手") as demo
 
 if __name__ == "__main__":
     demo.queue()
-    demo.launch(server_name="127.0.0.1", server_port=7860)
+    demo.launch(server_name="127.0.0.1", server_port=7861,share=False)
